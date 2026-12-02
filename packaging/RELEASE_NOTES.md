@@ -1,1 +1,1 @@
-Windows update checks and installer downloads now use the Windows certificate store. If version 1.1.0 shows a certificate error, install this release manually once, then open Settings > Updates and check again.
+Windows users can enable **Connect Tailscale while using Organizer** in Settings after installing Tailscale and signing in. Close the last Organizer tab to finish the current job and exit. Organizer disconnects Tailscale only when it started the connection.
