@@ -12,6 +12,7 @@ VERSION = open(os.path.join(ROOT, "packaging", "VERSION")).read().strip()
 
 # The app's pages; desktop_file_counter.py is looked up as a file by run_upload.py.
 datas = [(os.path.join(ROOT, name), ".") for name in ("app.html", "tracker.html", "desktop_file_counter.py")]
+datas += [(os.path.join(ROOT, "packaging", name), "packaging") for name in ("VERSION", "apply_update.sh")]
 # Scripts the app runs by name (ACTIONS in app.py), so PyInstaller can't see them being imported.
 hidden = ["ai_pdf_renamer", "run_upload", "desktop_file_counter", "src.drive_client"]
 binaries = []
@@ -21,10 +22,6 @@ for package in (["ocrmac"] if MAC else ["rapidocr", "onnxruntime"]):      # on-d
 
 a = Analysis([os.path.join(ROOT, "app.py")], pathex=[ROOT], datas=datas, binaries=binaries,
              hiddenimports=hidden, excludes=["tkinter"])
-# Keep only the Google Drive API description: the other ~580 files (about 100 MB) are never used,
-# and macOS scans every file the first time a downloaded app opens.
-DOCS = os.path.join("googleapiclient", "discovery_cache", "documents")
-a.datas = [d for d in a.datas if not d[0].startswith(DOCS) or os.path.basename(d[0]) == "drive.v3.json"]
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts,
           [("u", None, "OPTION"),            # unbuffered output: the page shows progress line by line

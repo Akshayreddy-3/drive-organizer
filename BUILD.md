@@ -21,6 +21,13 @@ the app, so installing a newer version keeps them:
   Then paste that computer's address in Settings > Reading model server.
 - **Google access file** (`credentials.json`): Settings > "Add Google access file".
 
+## Updating an installed copy
+
+Install version 1.1.0 manually once. Open Settings > Updates to check for a newer stable release.
+Download while working, then choose Restart and update after the current job finishes.
+The app checks the installer against the SHA-256 digest from the project’s GitHub release.
+It writes installation diagnostics to `last-update.log` in the settings folder.
+
 ## First open
 
 The apps are not signed with a paid Apple or Microsoft certificate, so each computer warns once:
@@ -41,13 +48,13 @@ page, which is the one link to share.
 
 **On this Mac:**
 
-    source .venv/bin/activate
-    pip install pyinstaller
+    source .venv-stable/bin/activate
+    python -m pip install -r requirements.txt pyinstaller==6.22.3
     packaging/build_mac.sh          # → dist/Drive-Organizer-Mac.dmg
 
 **On a Windows PC** (with Python and Inno Setup installed):
 
-    pip install -r requirements.txt pyinstaller
+    python -m pip install -r requirements.txt pyinstaller==6.22.3
     python -m PyInstaller packaging/drive_organizer.spec --noconfirm
     iscc /DAppVersion=1.0 packaging\windows_installer.iss      &rem → dist\Drive-Organizer-Setup.exe
 

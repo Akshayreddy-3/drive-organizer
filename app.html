@@ -146,6 +146,12 @@
       <ul class="checks" id="checks"></ul>
     </div>
 
+    <div class="card">
+      <h2>Updates</h2>
+      <p id="updateInfo" role="status"></p>
+      <button class="btn" id="updateBtn">Check for updates</button>
+    </div>
+
     <div class="card" id="autoCard">
       <h2>Start automatically</h2>
       <p class="hint">Keep Drive Organizer running quietly in the background whenever you are signed in to
@@ -307,9 +313,38 @@ function showTab(name) {
   document.querySelectorAll('main > section').forEach(s => s.classList.toggle('on', s.id === name));
   document.querySelector('main').style.maxWidth = name === 'history' ? 'none' : '';
   if (name === 'history') $('historyFrame').src = '/tracker.html';
-  if (name === 'settings') { loadState(); loadModels(); }
+  if (name === 'settings') { loadState(); loadModels(); updateStatus('auto'); }
 }
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => showTab(b.dataset.tab));
+
+let updateTimer, updateAction = 'check', updateBusy = false;
+async function updateStatus(action) {
+  if (updateBusy) return;
+  updateBusy = true;
+  clearTimeout(updateTimer);
+  const button = $('updateBtn');
+  button.disabled = true;
+  try {
+    const u = await api('/api/updates', action ? { action } : undefined);
+    const messages = {
+      checking: 'Checking for updates…', downloading: 'Downloading and verifying the update…',
+      available: 'Version ' + u.version + ' is available.',
+      ready: 'Version ' + u.version + ' is ready. Restart after your current job finishes.',
+      installing: 'Restarting Drive Organizer…', current: 'You have the latest release.',
+      error: u.message, idle: ''
+    };
+    $('updateInfo').textContent = 'Installed version ' + u.current + '. ' + messages[u.phase];
+    updateAction = u.phase === 'ready' ? 'install' : u.phase === 'available' && u.installed ? 'download' : 'check';
+    button.textContent = {check:'Check for updates', download:'Download update', install:'Restart and update'}[updateAction];
+    if (u.phase === 'available' && !u.installed) $('updateInfo').textContent += ' In-app installation requires the packaged app.';
+    button.disabled = ['checking', 'downloading', 'installing'].includes(u.phase);
+    if (u.phase === 'checking' || u.phase === 'downloading') updateTimer = setTimeout(() => updateStatus(), 1000);
+  } catch (err) {
+    $('updateInfo').textContent = err.message;
+    button.disabled = false;
+  } finally { updateBusy = false; }
+}
+$('updateBtn').onclick = () => updateStatus(updateAction);
 
 // ── State and setup check ──
 async function loadState() {
@@ -394,7 +429,11 @@ async function poll() {
   }
   p.chip.hidden = false;
   p.chip.className = 'chip' + (!job.running && job.code !== 0 ? ' bad' : '');
-  p.chip.textContent = (TITLES[job.action] || '') + ' · ' + (job.running ? 'Running…' : job.code === 0 ? 'Finished' : 'Stopped or failed');
+  let status = 'Stopped or failed';
+  if (job.running) status = 'Running…';
+  else if (job.code === 0) status = 'Finished';
+  else if (job.action === 'upload' && job.code === 3) status = 'Upload errors · see log';
+  p.chip.textContent = (TITLES[job.action] || '') + ' · ' + status;
   setButtons(job.running);
   if (job.running) pollTimer = setTimeout(poll, 800); else loadState();
 }

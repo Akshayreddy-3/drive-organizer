@@ -234,6 +234,8 @@ def main():
     
     # If no files were found, there's nothing to do.
     if not files:
+        if sys.platform == "win32":
+            print(f"Counting in: {scanner.scan_path} (0 items)")
         print("⚠ No files found. Nothing to upload.")
         sys.exit(0)  # Exit with code 0 (success — not an error, just nothing to do)
     
@@ -401,7 +403,7 @@ def main():
     # =========================================================================
     # Show a clear summary of what happened.
     print("\n" + "=" * 60)
-    print("  ✅ UPLOAD COMPLETE")
+    print("  ⚠ UPLOAD FINISHED WITH ERRORS" if total_errors else "  ✅ UPLOAD COMPLETE")
     print("=" * 60)
     
     if args.preview:
@@ -416,6 +418,8 @@ def main():
         print(f"\n📊 Final Results:")
         print(f"   • Total files scanned:  {total_scanned}")
         print(f"   • Files uploaded:       {total_uploaded}")
+        if total_errors:
+            print(f"   • Files failed:         {total_errors}")
         print(f"   • Name folders created: {navigator.folders_created_count}")
         
         # If we created new folders, list them so the user knows which ones.
@@ -446,7 +450,14 @@ def main():
     # Path to the counter script (should be in the same folder as this script)
     counter_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "desktop_file_counter.py")
     
-    if os.path.exists(counter_script):
+    if sys.platform == "win32":
+        print(f"Counting in: {scanner.scan_path} ({len(files)} items)")
+        try:
+            from upload_summary import print_summary
+            print_summary(files)
+        except Exception as exc:
+            print(f"Could not summarize {scanner.scan_path}: {type(exc).__name__}: {exc}")
+    elif os.path.exists(counter_script):
         try:
             # Run the script and let it print its own output directly to the terminal.
             subprocess.run([sys.executable, counter_script], check=True)
@@ -473,6 +484,9 @@ def main():
             print("📊 Run data logged for dashboard.")
     except Exception as e:
         print(f"⚠ Could not log run data: {e}")
+
+    if total_errors:
+        sys.exit(3)  # The app shows a distinct status for per-file upload failures.
 
 # =============================================================================
 # ENTRY POINT

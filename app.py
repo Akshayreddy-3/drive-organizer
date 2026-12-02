@@ -35,6 +35,7 @@ from urllib.parse import urlparse
 
 from dotenv import dotenv_values, set_key, unset_key
 
+import app_updates
 import secure_companies
 from dashboard_server import DashboardHandler, PROJECT_DIR, load_tracker_data
 from utils.platform import data_dir, get_desktop_path, setup_encoding
@@ -208,11 +209,19 @@ def pick_folder() -> str:
         cmd = ["osascript", "-e", f'POSIX path of (choose folder with prompt "{PICK_PROMPT}")']
     elif system == "Windows":
         cmd = ["powershell", "-NoProfile", "-STA", "-Command",
+               "$ErrorActionPreference = 'Stop'; "
+               "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
                "Add-Type -AssemblyName System.Windows.Forms; "
                "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
                f"$d.Description = '{PICK_PROMPT}'; "
                "$top = New-Object System.Windows.Forms.Form -Property @{TopMost = $true}; "
+               "$top.ShowInTaskbar = $false; $top.Opacity = 0; $top.Show(); $top.Activate(); "
                "if ($d.ShowDialog($top) -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }"]
+        result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode:
+            raise ValueError(f"Folder picker failed. Paste the folder path instead. {result.stderr.strip()}")
+        return clean_folder(result.stdout)
     else:
         raise ValueError("Type the folder path instead; there is no folder chooser on this system.")
     return clean_folder(subprocess.run(cmd, capture_output=True, text=True,
@@ -381,6 +390,8 @@ def start_job(action: str, folder: str):
         raise ValueError("No Drive destination yet. Add your Drive folder link in Settings first.")
 
     with job_lock:
+        if app_updates.snapshot()["phase"] == "installing":
+            raise ValueError("The app is restarting for an update.")
         if job["running"]:
             raise ValueError("Something is already running. Wait for it to finish or press Stop.")
         # .env is re-read here so a setting saved a moment ago applies to this run
@@ -475,6 +486,8 @@ class AppHandler(DashboardHandler):
                 return self._send_json(model_choice(env().get("OLLAMA_URL") or DEFAULT_OLLAMA))
             except ValueError as err:
                 return self._send_json({"error": str(err)}, status=400)
+        if parsed.path == "/api/updates":
+            return self._send_json(app_updates.snapshot())
         if parsed.path == "/api/job":
             since = int(parsed.query.split("=")[1]) if parsed.query.startswith("since=") else 0
             return self._send_json({"action": job["action"], "running": job["running"],
@@ -487,9 +500,12 @@ class AppHandler(DashboardHandler):
         if not self._is_local():
             return
         # Other websites can't send JSON here without permission this server never gives
-        if "application/json" not in (self.headers.get("Content-Type") or ""):
+        if self.headers.get_content_type() != "application/json":
             return self._send_json({"error": "Forbidden"}, status=403)
         path = urlparse(self.path).path
+        if path == "/api/updates" and self.headers.get("Origin") not in (
+                None, "http://" + self.headers.get("Host", "")):
+            return self._send_json({"error": "Forbidden"}, status=403)
         if path.startswith("/api/verify"):
             return super().do_POST()
         try:
@@ -501,6 +517,18 @@ class AppHandler(DashboardHandler):
             self._send_json({"error": f"{type(e).__name__}: {e}"}, status=500)
 
     def _handle(self, path: str, body: dict) -> dict:
+        if path == "/api/updates":
+            action = body.get("action")
+            if action in ("auto", "check", "download"):
+                return app_updates.start(action)
+            if action != "install":
+                raise ValueError("Unknown update action.")
+            with job_lock:
+                if job["running"]:
+                    raise ValueError("Finish the current job before restarting.")
+                app_updates.install()
+                threading.Timer(0.5, quit_app).start()
+            return app_updates.snapshot()
         if path == "/api/settings":
             folder_id = drive_folder_id(body.get("drive_link", ""))
             if not folder_id:
@@ -549,6 +577,7 @@ def main():
     parser = argparse.ArgumentParser(description="Drive Organizer app")
     parser.add_argument("--port", type=int, default=8686)
     parser.add_argument("--no-open", action="store_true", help="Don't open the browser")
+    parser.add_argument("--headless", action="store_true", help="Serve without a macOS desktop session")
     args = parser.parse_args()
     setup_encoding()
 
@@ -565,7 +594,7 @@ def main():
     print("     Keep this window open while you use the app. Close it (or press Ctrl+C) to quit.\n")
     if not args.no_open:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
-    if FROZEN and platform.system() == "Darwin":
+    if FROZEN and platform.system() == "Darwin" and not args.headless:
         return serve_as_mac_app(server, url)
     try:
         server.serve_forever()

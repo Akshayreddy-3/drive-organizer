@@ -183,7 +183,8 @@ class AutostartTests(unittest.TestCase):
         self.run_mock.return_value = mock.Mock(returncode=0, stderr="")
 
     def test_mac_agent_is_written_and_started_at_sign_in(self):
-        with mock.patch.object(app.platform, "system", return_value="Darwin"):
+        with mock.patch.object(app.platform, "system", return_value="Darwin"), \
+             mock.patch.object(app.os, "getuid", return_value=501, create=True):
             app.set_autostart(True)
             with open(self.path, "rb") as f:
                 agent = app.plistlib.load(f)
@@ -197,7 +198,8 @@ class AutostartTests(unittest.TestCase):
 
     def test_mac_refusal_leaves_nothing_behind(self):
         self.run_mock.return_value = mock.Mock(returncode=5, stderr="denied")
-        with mock.patch.object(app.platform, "system", return_value="Darwin"):
+        with mock.patch.object(app.platform, "system", return_value="Darwin"), \
+             mock.patch.object(app.os, "getuid", return_value=501, create=True):
             with self.assertRaises(ValueError):
                 app.set_autostart(True)
         self.assertFalse(os.path.exists(self.path))

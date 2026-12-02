@@ -58,12 +58,11 @@ def get_desktop_path() -> Path:
     if platform.system() == "Windows":
         try:
             import winreg
-            key = winreg.OpenKey(
+            with winreg.OpenKey(
                 winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
-            )
-            desktop = Path(winreg.QueryValueEx(key, "Desktop")[0])
-            winreg.CloseKey(key)
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as key:
+                desktop = Path(os.path.expandvars(winreg.QueryValueEx(key, "Desktop")[0]))
         except Exception:
             # Fall through to the default below
             pass

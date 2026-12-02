@@ -7,6 +7,7 @@ __pycache__/
 env/
 venv/
 .venv/
+.venv-stable/
 ENV/
 
 # Google OAuth tokens (sensitive)

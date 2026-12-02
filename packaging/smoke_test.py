@@ -117,6 +117,65 @@ print("libraries ok")
 '''
 
 
+# Exercise the packaged upload entry point using only a local stand-in for Google Drive.
+UPLOAD_CHECK = r'''
+import os, sys
+os.environ["BASE_FOLDER_ID"] = "sample-destination"
+import run_upload
+
+fail_one = "--fail-one" in sys.argv
+if fail_one:
+    sys.argv.remove("--fail-one")
+
+class SampleDrive:
+    def list_root_folders(self):
+        return [{"id": "example", "name": "Example Co"}]
+
+    def find_folder(self, name, parent):
+        return {"name": name, "id": parent + "/" + name}
+
+    def list_files_in_folder(self, folder):
+        return []
+
+    def upload_file(self, path, folder):
+        if fail_one and path.endswith("Birch.pdf"):
+            raise OSError("Sample upload failure")
+        return {"id": os.path.basename(path), "name": os.path.basename(path)}
+
+run_upload.DriveClient = SampleDrive
+sys.argv = ["run_upload.py", "--path", *sys.argv[3:]]
+run_upload.main()
+'''
+
+
+def check_upload_summary(run_in_app, folder):
+    os.makedirs(folder, exist_ok=True)
+    for sender in ("Atlas", "Birch"):
+        with open(os.path.join(folder, f"Example Co - From {sender}.pdf"), "wb"):
+            pass
+    for mode in (["--preview"], []):
+        result = run_in_app(UPLOAD_CHECK, folder, *mode)
+        title = "Preview Summary:" if mode else "Final Results:"
+        expected = ["UPLOAD COMPLETE", title,
+                    "Files found:      2" if mode else "Files uploaded:       2",
+                    "Desktop File Groups (by Name)", "2 file(s) in 2 group(s)", "📋 Summary:",
+                    "Company Summary (Total Files)", "2 file(s) across 1 company", "Run data logged"]
+        if WINDOWS:
+            expected.insert(3, f"Counting in: {folder} (2 items)")
+        positions = [result.stdout.find(token) for token in expected]
+        check(f"packaged {title} prints both files and the company total in order",
+              result.returncode == 0 and min(positions) >= 0 and positions == sorted(positions),
+              (result.stdout + result.stderr)[-1200:])
+
+
+    result = run_in_app(UPLOAD_CHECK, folder, "--fail-one")
+    expected = ["UPLOAD FINISHED WITH ERRORS", "Files uploaded:       1", "Files failed:         1",
+                "Example Co - From Birch.pdf (Upload error)", "Company Summary (Total Files)", "Run data logged"]
+    check("one failed upload reports its filename, saves history and signals the UI",
+          result.returncode == 3 and all(token in result.stdout for token in expected),
+          (result.stdout + result.stderr)[-1200:])
+
+
 def main():
     exe = os.path.abspath(sys.argv[1])
     work = tempfile.mkdtemp(prefix="drive-organizer-test-")
@@ -150,7 +209,10 @@ def main():
 
     port = free_port()
     base = f"http://127.0.0.1:{port}"
-    app = subprocess.Popen([exe, "--no-open", "--port", str(port)], env=app_env)
+    launch = [exe, "--no-open", "--port", str(port)]
+    if "--headless" in sys.argv[2:]:
+        launch.append("--headless")
+    app = subprocess.Popen(launch, env=app_env)
 
     def call(path, body=None, headers=None, raw=False):
         """(status, parsed JSON or text) for a GET, or a JSON POST when body is given."""
@@ -184,11 +246,14 @@ def main():
                 time.sleep(1)
         check("the app starts and answers", started)
         if not started:
-            return
+            raise SystemExit(1)
         state = call("/api/state")[1]
         check("a fresh install starts empty", not state["drive_link"] and state["companies_count"] == 0
               and not state["signed_in"] and not state["has_credentials"], json.dumps(state)[:300])
 
+        check("installed version is available to Settings", bool(call("/api/updates")[1].get("current")))
+        check("a restart without a verified download is refused",
+              call("/api/updates", {"action": "install"})[0] == 400)
         print("\n3. Pages and safety")
         check("the app page loads", call("/", raw=True)[0] == 200)
         check("the History page loads", call("/tracker.html", raw=True)[0] == 200)
@@ -278,8 +343,11 @@ def main():
         check("the upload preview stops with an error instead of hanging", job["code"] not in (0, "timed out"),
               f"exit {job['code']}: " + "\n".join(job["lines"])[-400:])
 
+        summary_folder = os.path.join(work, "Selected Scans" if WINDOWS else "Desktop")
+        check_upload_summary(run_in_app, summary_folder)
+
         print("\n7. Second start and Quit")
-        second = subprocess.Popen([exe, "--no-open", "--port", str(port)], env=app_env)
+        second = subprocess.Popen(launch, env=app_env)
         try:
             code = second.wait(timeout=60)
         except subprocess.TimeoutExpired:       # it took the port too: two copies are now running
