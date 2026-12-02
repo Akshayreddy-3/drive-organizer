@@ -252,6 +252,14 @@ def main():
               and not state["signed_in"] and not state["has_credentials"], json.dumps(state)[:300])
 
         check("installed version is available to Settings", bool(call("/api/updates")[1].get("current")))
+        if WINDOWS:
+            _, update = call("/api/updates", {"action": "check"})
+            deadline = time.monotonic() + 45
+            while update["phase"] == "checking" and time.monotonic() < deadline:
+                time.sleep(0.25)
+                _, update = call("/api/updates")
+            check("installed Windows updater can verify GitHub's certificate",
+                  update["phase"] in ("current", "available"), str(update))
         check("a restart without a verified download is refused",
               call("/api/updates", {"action": "install"})[0] == 400)
         print("\n3. Pages and safety")

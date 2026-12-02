@@ -17,3 +17,5 @@ cryptography==50.0.2
 
 # httplib2 uses PySocks for HTTPS proxies when connecting to Google Drive.
 PySocks==1.7.1
+
+truststore==0.10.5; sys_platform == "win32"

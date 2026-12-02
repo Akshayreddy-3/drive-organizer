@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -32,10 +33,18 @@ def snapshot():
                     phase=phase, message=message, installed=bool(getattr(sys, "frozen", False)))
 
 
+def open_update(request, timeout):
+    if sys.platform == "win32":
+        import truststore
+        context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        return urlopen(request, timeout=timeout, context=context)
+    return urlopen(request, timeout=timeout)
+
+
 def latest():
     req = Request(f"https://api.github.com/repos/{REPO}/releases/latest",
                   headers={"Accept": "application/vnd.github+json", "User-Agent": "Drive-Organizer"})
-    with urlopen(req, timeout=15) as response:
+    with open_update(req, timeout=15) as response:
         data = json.load(response)
     tag = data["tag_name"]
     if data.get("draft") or data.get("prerelease") or not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
@@ -57,7 +66,7 @@ def download(info, folder):
     target = folder / info["name"]
     digest = hashlib.sha256()
     size = 0
-    with urlopen(info["url"], timeout=45) as response, target.open("xb") as output:
+    with open_update(info["url"], timeout=45) as response, target.open("xb") as output:
         while chunk := response.read(1024 * 1024):
             size += len(chunk)
             if size > info["size"]:
