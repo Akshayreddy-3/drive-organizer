@@ -35,6 +35,8 @@ from urllib.parse import urlparse
 
 from dotenv import dotenv_values, set_key, unset_key
 
+import time
+from windows_session import WindowsSession
 import app_updates
 import secure_companies
 from dashboard_server import DashboardHandler, PROJECT_DIR, load_tracker_data
@@ -351,6 +353,8 @@ def state() -> dict:
         companies_count, companies_error = 0, str(err)
     return {
         "platform": platform.system(),
+        "manage_tailscale": e.get("MANAGE_TAILSCALE") == "1",
+        "tailscale_status": windows_session.message,
         "local_model": LOCAL_MODEL,
         "can_autostart": bool(autostart_path()),
         "autostart": autostart_enabled(),
@@ -414,7 +418,17 @@ def quit_app():
     """Stop the app. The packaged app has no window to close, so the page has a Quit button."""
     if job["running"]:
         job["proc"].terminate()
-    os._exit(0)
+    try:
+        windows_session.disconnect()
+    finally:
+        os._exit(0)
+
+
+windows_session = WindowsSession(
+    lambda: env().get("MANAGE_TAILSCALE") == "1",
+    lambda: job["running"] or app_updates.snapshot()["phase"] in ("downloading", "installing"),
+    quit_app,
+)
 
 
 def serve_as_mac_app(server, url: str):
@@ -474,6 +488,25 @@ class AppHandler(DashboardHandler):
         if parsed.path in ("/", "/app.html"):
             self.path = "/app.html"
             return SimpleHTTPRequestHandler.do_GET(self)
+        if parsed.path == "/api/session" and platform.system() == "Windows":
+            if self.headers.get("Sec-Fetch-Site") != "same-origin" or self.headers.get("Accept") != "text/event-stream":
+                return self._send_json({"error": "Forbidden"}, status=403)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            windows_session.opened()
+            try:
+                self.wfile.write(b"event: connected\ndata: ready\n\n")
+                while True:
+                    self.wfile.write(b": open\n\n")
+                    self.wfile.flush()
+                    time.sleep(2)
+            except OSError:
+                pass
+            finally:
+                windows_session.closed()
+            return
         if parsed.path == "/api/state":
             return self._send_json(state())
         if parsed.path == "/api/companies":
@@ -554,6 +587,18 @@ class AppHandler(DashboardHandler):
             save_credentials(str(body.get("text", "")))
         elif path == "/api/quit":
             threading.Timer(0.3, quit_app).start()       # after this answer has been sent
+        elif path == "/api/tailscale" and platform.system() == "Windows":
+            on = body.get("on")
+            if not isinstance(on, bool):
+                raise ValueError("Choose On or Off.")
+            with windows_session.lock:
+                if on:
+                    save_env("MANAGE_TAILSCALE", "1")
+                    windows_session.connect()
+                else:
+                    windows_session.disconnect()
+                    save_env("MANAGE_TAILSCALE", "0")
+                    windows_session.message = ""
         elif path == "/api/autostart":
             set_autostart(bool(body.get("on")))
         elif path == "/api/pick-folder":

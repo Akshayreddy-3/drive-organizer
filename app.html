@@ -152,6 +152,12 @@
       <button class="btn" id="updateBtn">Check for updates</button>
     </div>
 
+    <div class="card" id="tailscaleCard" hidden>
+      <h2>Connect Tailscale while using Organizer</h2>
+      <p>After signing in to Tailscale once, open Organizer to connect. Close the last tab to exit after any job finishes. Organizer disconnects only a connection it started.</p>
+      <button class="btn" id="tailscaleBtn">Turn on</button>
+      <span id="tailscaleStatus" role="status"></span>
+    </div>
     <div class="card" id="autoCard">
       <h2>Start automatically</h2>
       <p class="hint">Keep Drive Organizer running quietly in the background whenever you are signed in to
@@ -353,6 +359,13 @@ async function loadState() {
   if (document.activeElement !== $('driveLink')) $('driveLink').value = appState.drive_link;
   if (document.activeElement !== $('ollamaUrl')) $('ollamaUrl').value = appState.ollama_url;
   $('accountStatus').textContent = appState.signed_in ? 'Google account: signed in' : 'Google account: not signed in';
+  $('tailscaleCard').hidden = appState.platform !== 'Windows';
+  if (appState.platform === 'Windows' && !tabSession) {
+    tabSession = new EventSource('/api/session');
+    tabSession.addEventListener('connected', () => loadState().catch(() => {}));
+  }
+  $('tailscaleBtn').textContent = appState.manage_tailscale ? 'Turn off' : 'Turn on';
+  $('tailscaleStatus').textContent = appState.manage_tailscale ? 'On. ' + appState.tailscale_status : 'Off';
   $('autoCard').hidden = !appState.can_autostart;
   $('autoBtn').textContent = appState.autostart ? 'Turn off' : 'Turn on';
   $('autoStatus').textContent = appState.autostart ? 'On: starts when you sign in' : 'Off';
@@ -486,6 +499,15 @@ $('autoBtn').onclick = async () => {
     await api('/api/autostart', { on: !appState.autostart }); await loadState();
     say('autoMsg', appState.autostart ? 'Done. Drive Organizer will start by itself when you sign in.' : 'Turned off.', 'good');
   } catch (e) { say('autoMsg', e.message, 'bad'); }
+};
+let tabSession;
+$('tailscaleBtn').onclick = async () => {
+  $('tailscaleBtn').disabled = true;
+  try {
+    await api('/api/tailscale', {on: !appState.manage_tailscale});
+    await loadState();
+  } catch (err) { $('tailscaleStatus').textContent = err.message; }
+  finally { $('tailscaleBtn').disabled = false; }
 };
 $('addCreds').onclick = () => $('credsFile').click();
 $('credsFile').onchange = async () => {
