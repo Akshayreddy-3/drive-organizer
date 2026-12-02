@@ -1,12 +1,19 @@
-google-api-python-client>=2.0.0
-google-auth-httplib2>=0.1.0
-google-auth-oauthlib>=1.0.0
-python-dotenv>=1.0.0
+google-api-python-client==2.202.0
+google-auth-httplib2==0.4.4
+google-auth-oauthlib==1.5.0
+python-dotenv==1.2.4
 
-# AI PDF Renamer (ai_pdf_renamer.py)
-google-genai>=1.0.0
-PyMuPDF>=1.23.0
-Pillow>=10.0.0
+# PDF Renamer (ai_pdf_renamer.py) — runs locally; also needs the Ollama app (ollama.com)
+PyMuPDF==2.2
+Pillow==13.0.0
+ocrmac==1.0.1; sys_platform == "darwin"
+rapidocr==3.10.0; sys_platform != "darwin"      # on-device OCR for Windows (models ship in the package)
+onnxruntime==1.32.0; sys_platform != "darwin"
+rapidfuzz==3.14.7
+google-genai==3.6.1   # only for --gemini-fallback
 
 # Company data encryption (secure_companies.py)
-cryptography>=41.0.0
+cryptography==50.0.2
+
+# httplib2 uses PySocks for HTTPS proxies when connecting to Google Drive.
+PySocks==1.7.1

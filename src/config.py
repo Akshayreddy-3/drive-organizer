@@ -67,7 +67,8 @@ load_dotenv()
 # and they'll work no matter where you run the script from.
 # The underscore prefix (_BASE_DIR) means it's a "private" variable —
 # only used inside this file, not meant to be imported by other files.
-_BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from utils.platform import data_dir
+_BASE_DIR = data_dir()   # the project root when run from source; the user's data folder in the packaged app
 
 # Path to the Google OAuth credentials file.
 # This file is downloaded from Google Cloud Console and contains your
@@ -126,8 +127,8 @@ else:
 
 # The ID of the folder where all project folders should be located.
 # If set, the script will only search for and create folders INSIDE this one.
-# Provided by user: https://drive.google.com/drive/folders/1NcpbemBBPxLzBjtkUml9KbAk8uWiCfLA
-BASE_FOLDER_ID = os.getenv('BASE_FOLDER_ID', '1NcpbemBBPxLzBjtkUml9KbAk8uWiCfLA')
+# Each user sets their own in the app's Settings page (saved to .env).
+BASE_FOLDER_ID = os.getenv('BASE_FOLDER_ID', '')
 
 
 # =============================================================================

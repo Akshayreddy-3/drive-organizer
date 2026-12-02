@@ -26,9 +26,11 @@ from urllib.parse import urlparse, parse_qs
 # Add project root to path so we can import DataTracker
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-# The path to tracker_data.json (same directory as this script)
+from utils.platform import data_dir
+
+# The app's own pages live next to this script; tracker_data.json lives with the user's data
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_FILE = os.path.join(PROJECT_DIR, "tracker_data.json")
+DATA_FILE = os.path.join(data_dir(), "tracker_data.json")
 
 
 def load_tracker_data():
@@ -92,8 +94,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             })
             return
 
-        # Everything else: serve as static file
-        return super().do_GET()
+        # Only the dashboard page and its data file are served; the project
+        # folder also holds .env, token.json and the company list.
+        if path in ("/tracker.html", "/tracker_data.json"):
+            return super().do_GET()
+
+        self._send_json({"error": "Not found"}, status=404)
 
     def do_POST(self):
         """Handle POST requests."""
@@ -177,23 +183,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
         self.end_headers()
         self.wfile.write(body)
-
-    def do_OPTIONS(self):
-        """Handle CORS preflight requests."""
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
-
-    def end_headers(self):
-        """Add CORS headers to all responses."""
-        self.send_header("Access-Control-Allow-Origin", "*")
-        super().end_headers()
 
     def log_message(self, format, *args):
         """Custom log formatting."""
@@ -274,7 +266,7 @@ def main():
     print()
 
     # Create the server
-    server = HTTPServer(("", port), DashboardHandler)
+    server = HTTPServer(("127.0.0.1", port), DashboardHandler)   # this Mac only, not the network
 
     # Auto-open browser (in a separate thread to not block)
     if not args.no_open:
