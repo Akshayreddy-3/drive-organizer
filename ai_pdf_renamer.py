@@ -335,15 +335,42 @@ SENDER_LINES   = 30    # the model sees only the top lines, where the sender's n
 
 _rapid_engine = None   # RapidOCR loads its models once, on first use
 
+def windows_fast_ocr(img):
+    """Read an English scan locally with MuPDF's Tesseract engine."""
+    folder = (os.path.join(sys._MEIPASS, "tessdata") if getattr(sys, "frozen", False)
+              else os.path.join(sys.prefix, "share", "tessdata"))
+    gray = img.convert("L").resize(tuple(max(1, n * 2 // 3) for n in img.size), Image.Resampling.LANCZOS)
+    pix = fitz.Pixmap(fitz.csGRAY, gray.width, gray.height, gray.tobytes(), False)
+    pix.set_dpi(200, 200)
+    pdf = pix.pdfocr_tobytes(compress=False, language="eng", tessdata=folder)
+    with fitz.open(stream=pdf, filetype="pdf") as doc:
+        return doc[0].get_text().strip().splitlines()
+
 def ocr_page(img) -> List[str]:
     """Text lines of one page image, top-to-bottom, read on this computer:
     Apple Vision on a Mac, RapidOCR (models bundled in the package) elsewhere."""
     if ocrmac is not None:
         return [text for text, _conf, _bbox in
                 ocrmac.OCR(img, recognition_level="accurate", language_preference=["en-US"]).recognize()]
+    if sys.platform == "win32":
+        try:
+            lines = windows_fast_ocr(img)
+            if sum(c.isalnum() for line in lines for c in line) >= 12:
+                return lines
+        except (RuntimeError, ValueError, OSError) as exc:
+            print(f"    Fast OCR unavailable ({exc}); using RapidOCR.")
     global _rapid_engine
     if _rapid_engine is None:
-        _rapid_engine = RapidOCR(params={"Global.log_level": "warning"})   # no startup chatter
+        params = {"Global.log_level": "warning"}
+        if sys.platform == "win32":
+            # Limit the text detector only. Keep the detailed scan for reading
+            # individual lines and for any subsequent vision fallback.
+            params.update({
+                "Det.limit_type": "max",
+                "Det.limit_side_len": 1024,
+                "EngineConfig.onnxruntime.intra_op_num_threads": 2,
+            })
+        _rapid_engine = RapidOCR(params=params)
     return list(_rapid_engine(numpy.array(img)).txts or ())
 
 def ocr_pdf(pdf_path: str) -> str:

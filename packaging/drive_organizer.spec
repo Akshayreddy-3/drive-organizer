@@ -15,6 +15,8 @@ datas = [(os.path.join(ROOT, name), ".") for name in ("app.html", "tracker.html"
 datas += [(os.path.join(ROOT, "packaging", name), "packaging") for name in ("VERSION", "apply_update.sh")]
 # Scripts the app runs by name (ACTIONS in app.py), so PyInstaller can't see them being imported.
 hidden = ["ai_pdf_renamer", "run_upload", "desktop_file_counter", "src.drive_client"]
+if sys.platform == "win32":
+    datas.append((os.path.join(sys.prefix, "share", "tessdata", "eng.traineddata"), "tessdata"))
 binaries = []
 for package in (["ocrmac"] if MAC else ["rapidocr", "onnxruntime"]):      # on-device OCR and its models
     d, b, h = collect_all(package)

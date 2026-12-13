@@ -80,3 +80,27 @@ class RenamePreviewTests(unittest.TestCase):
         _, log = self.preview("darwin", ["a.pdf", "b.pdf"], read, sender)
         self.assertEqual(calls, ["a.pdf", "model", "b.pdf", "model"])
         self.assertNotIn("matching + model", log)
+
+
+class WindowsOCRTests(unittest.TestCase):
+    def test_windows_limits_detection_work_and_reuses_engine(self):
+        with patch.object(sys, "platform", "win32"), \
+             patch.object(renamer, "ocrmac", None), patch.object(renamer, "_rapid_engine", None), \
+             patch.object(renamer, "windows_fast_ocr", side_effect=[[], RuntimeError("missing model")]), \
+             patch.object(renamer, "numpy", create=True), patch.object(renamer, "RapidOCR", create=True) as engine:
+            engine.return_value.return_value.txts = ["Northwind", "Contoso Ltd"]
+            self.assertEqual(renamer.ocr_images(["page one", "page two"]),
+                             "Northwind\nContoso Ltd\nNorthwind\nContoso Ltd")
+            engine.assert_called_once()
+            params = engine.call_args.kwargs["params"]
+            self.assertEqual(params["Det.limit_type"], "max")
+            self.assertEqual(params["Det.limit_side_len"], 1024)
+            self.assertEqual(params["EngineConfig.onnxruntime.intra_op_num_threads"], 2)
+
+    def test_fast_english_text_skips_rapidocr(self):
+        lines = ["Northwind Utilities", "Contoso Ltd"]
+        with patch.object(sys, "platform", "win32"), patch.object(renamer, "ocrmac", None), \
+             patch.object(renamer, "windows_fast_ocr", return_value=lines), \
+             patch.object(renamer, "_rapid_engine") as engine:
+            self.assertEqual(renamer.ocr_page(None), lines)
+            engine.assert_not_called()
