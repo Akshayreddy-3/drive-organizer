@@ -1,5 +1,5 @@
-Windows now uses Tesseract Fast for English scans and falls back to RapidOCR when it finds too little text. No separate OCR installation is needed.
+Windows Preview names now checks recognized agency letterheads locally, skips blank pages and sends smaller images to the sender vision model. It checks the second page only if needed.
 
-For long letters, the first sender request uses the opening and closing lines. If needed, Drive Organizer retries with more text. Preview names shows the time for each Ollama request.
+Sender vision has a shared 30-second limit across both pages. If the sender is still unknown, the suggested filename ends in From UNKNOWN.pdf. Company identification keeps its full-resolution fallback. Files without a confirmed company stay untouched.
 
-Review the suggested names before applying them, especially for rotated scans. For best results, scan pages upright.
+Review the suggested names before applying them, especially when the letterhead is faint or the scan is rotated.
