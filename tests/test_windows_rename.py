@@ -173,7 +173,7 @@ class WindowsPreviewQualityTests(unittest.TestCase):
                 raise TimeoutError()
             with renamer.Image.open(io.BytesIO(base64.b64decode(msg["images"][0]))) as img:
                 calls.append((img.size, timeout))
-            if timeout == 15:
+            if timeout <= 30:
                 raise TimeoutError()
             return io.BytesIO(json.dumps({"message": {"content": json.dumps({"recipient": "Contoso Ltd"})}}).encode())
 
@@ -181,7 +181,10 @@ class WindowsPreviewQualityTests(unittest.TestCase):
             names = renamer.name_index([{"name": "Contoso Ltd"}])
             self.assertEqual(renamer.read_recipient("invoice", "", names, True, [page]), ("Contoso Ltd", "vision model"))
             self.assertEqual(renamer.extract_sender_vision([page], "Contoso Ltd"), "UNKNOWN")
-        self.assertEqual(calls, [("text", 600), ((1600, 2000), 600), ((1229, 1536), 15)])
+        self.assertEqual(calls[:2], [("text", 600), ((1600, 2000), 600)])
+        self.assertEqual(calls[2][0], (1024, 1280))
+        self.assertTrue(0 < calls[2][1] <= 30)
+        self.assertEqual(renamer.WINDOWS_SENDER_TIMEOUT, 30)
         self.assertEqual(page.size, (1600, 2000))
 
     def test_apply_unknown_sender_but_leave_unmatched_company_alone(self):
@@ -192,7 +195,7 @@ class WindowsPreviewQualityTests(unittest.TestCase):
             pages = [renamer.Image.new("RGB", (40, 40), "black")]
             stages = []
 
-            def chat(body, stage):
+            def chat(body, stage, **kwargs):
                 stages.append(stage)
                 if stage == "sender vision":
                     raise TimeoutError()
@@ -229,7 +232,7 @@ class WindowsPreviewQualityTests(unittest.TestCase):
         release = threading.Event()
         page = renamer.Image.new("RGB", (40, 40), "black")
 
-        def slow_reply(body, stage):
+        def slow_reply(body, stage, **kwargs):
             release.wait(2)
             return {"sender": "Late answer"}
 
@@ -239,3 +242,27 @@ class WindowsPreviewQualityTests(unittest.TestCase):
                 self.assertEqual(renamer.extract_sender_vision([page], "Contoso Ltd"), "UNKNOWN")
         finally:
             release.set()
+
+    def test_first_page_success_skips_second_and_retry_shares_deadline(self):
+        pages = [renamer.Image.new("RGB", (64, 64), color) for color in ("red", "blue")]
+        with patch.object(sys, "platform", "win32"), patch.object(renamer, "ollama_chat") as chat:
+            chat.return_value = {"sender": "Northwind"}
+            self.assertEqual(renamer.extract_sender_vision(pages, "Contoso"), "Northwind")
+            chat.assert_called_once()
+            chat.reset_mock()
+            chat.side_effect = [{"sender": "UNKNOWN"}, {"sender": "Northwind"}]
+            self.assertEqual(renamer.extract_sender_vision(pages, "Contoso"), "Northwind")
+            first, second = chat.call_args_list
+            self.assertEqual(first.kwargs["deadline"], second.kwargs["deadline"])
+            images = [call.args[0]["messages"][0]["images"] for call in (first, second)]
+            self.assertEqual([len(group) for group in images], [1, 1])
+            self.assertNotEqual(*images)
+
+    def test_mac_sends_both_pages_in_one_request(self):
+        pages = [renamer.Image.new("RGB", (64, 64), color) for color in ("red", "blue")]
+        with patch.object(sys, "platform", "darwin"), patch.object(renamer, "ollama_chat") as chat:
+            chat.return_value = {"sender": "Northwind"}
+            self.assertEqual(renamer.extract_sender_vision(pages, "Contoso"), "Northwind")
+            chat.assert_called_once()
+            self.assertEqual(len(chat.call_args.args[0]["messages"][0]["images"]), 2)
+            self.assertEqual(chat.call_args.kwargs, {})

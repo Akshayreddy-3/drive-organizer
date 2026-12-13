@@ -519,7 +519,7 @@ def hide_recipient(text: str, recipient: str) -> str:
     """Replace every OCR line naming the recipient; a small model otherwise picks it as the sender."""
     return "\n".join("[RECIPIENT]" if same_org(line, recipient) else line for line in text.splitlines())
 
-WINDOWS_SENDER_TIMEOUT = 15
+WINDOWS_SENDER_TIMEOUT = 30
 AGENCY_HEADERS = {
     "internal revenue service": "IRS",
     "missouri department of labor and industrial relations": "MISSOURI DEPARTMENT OF LABOR AND INDUSTRIAL RELATIONS",
@@ -546,12 +546,14 @@ def agency_sender(lines, recipient):
         return sender
     return None
 
-def ollama_chat(body, stage):
+def ollama_chat(body, stage, *, deadline=None):
     req = urllib.request.Request(f"{OLLAMA_URL}/api/chat", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     start = time.perf_counter()
     try:
-        timeout = WINDOWS_SENDER_TIMEOUT if sys.platform == "win32" and stage == "sender vision" else 600
+        timeout = 600 if deadline is None else deadline - time.monotonic()
+        if timeout <= 0:
+            raise TimeoutError("Sender vision deadline reached")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(json.loads(resp.read())["message"]["content"])
     finally:
@@ -608,13 +610,44 @@ def extract_sender_vision(images: list, recipient: str, model: str = VISION_MODE
     extraction returns UNKNOWN."""
     if not images:
         return "UNKNOWN"
+    if sys.platform != "win32":
+        return _vision_sender_request(images, recipient, model)
+
+    # Include JPEG encoding, transport and both pages in one wall-clock budget.
+    # A socket timeout alone can restart on each read.
+    from concurrent.futures import Future
+    from threading import Thread
+    deadline = time.monotonic() + WINDOWS_SENDER_TIMEOUT
+    result = Future()
+
+    def read_pages():
+        try:
+            for img in images:
+                if time.monotonic() >= deadline:
+                    break
+                sender = _vision_sender_request([img], recipient, model, deadline)
+                if sender != "UNKNOWN":
+                    result.set_result(sender)
+                    return
+        except Exception:
+            pass
+        result.set_result("UNKNOWN")
+
+    Thread(target=read_pages, daemon=True).start()
+    try:
+        return result.result(timeout=max(0, deadline - time.monotonic()))
+    except TimeoutError:
+        return "UNKNOWN"
+
+def _vision_sender_request(images, recipient, model, deadline=None):
     img_list = []
     for img in images:
-        if sys.platform == "win32" and max(img.size) > 1536:
-            img = img.copy()
-            img.thumbnail((1536, 1536), Image.Resampling.LANCZOS)
+        if deadline is not None and max(img.size) > 1280:
+            scale = 1280 / max(img.size)
+            size = tuple(max(1, round(n * scale)) for n in img.size)
+            img = img.resize(size, Image.Resampling.LANCZOS, reducing_gap=2)
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=90)
+        img.save(buf, format="JPEG", quality=85 if deadline is not None else 90)
         img_list.append(base64.b64encode(buf.getvalue()).decode())
 
     body = {
@@ -625,23 +658,15 @@ def extract_sender_vision(images: list, recipient: str, model: str = VISION_MODE
                       "content": VISION_SENDER_PROMPT.format(recipient=recipient),
                       "images": img_list}],
     }
-    try:
-        if sys.platform == "win32":
-            # A socket timeout alone can restart on each read. Bound the entire wait.
-            from concurrent.futures import Future
-            from threading import Thread
-            result = Future()
-
-            def request_sender():
-                try:
-                    result.set_result(ollama_chat(body, "sender vision"))
-                except Exception as exc:
-                    result.set_exception(exc)
-
-            Thread(target=request_sender, daemon=True).start()
-            data = result.result(timeout=WINDOWS_SENDER_TIMEOUT)
-        else:
+    if deadline is not None:
+        body["options"]["num_predict"] = 64
+        data = ollama_chat(body, "sender vision", deadline=deadline)
+    else:
+        try:
             data = ollama_chat(body, "sender vision")
+        except Exception:
+            return "UNKNOWN"
+    try:
         sender = (data.get("sender") or "").strip()
     except Exception:
         return "UNKNOWN"
