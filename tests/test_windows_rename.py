@@ -13,6 +13,10 @@ import ai_pdf_renamer as renamer
 
 class RenamePreviewTests(unittest.TestCase):
     def preview(self, platform, files, ocr, sender, vision=False):
+        class Page(str):
+            def getextrema(self):
+                return [(0, 255)] * 3
+
         with tempfile.TemporaryDirectory() as folder:
             for name in files:
                 Path(folder, name).touch()
@@ -24,7 +28,7 @@ class RenamePreviewTests(unittest.TestCase):
                  patch.object(renamer, "load_reference_list", return_value={"companies": [{"name": "Contoso Ltd"}]}), \
                  patch.object(renamer, "check_ollama", return_value={renamer.LOCAL_MODEL}), \
                  patch.object(renamer, "ollama_has_vision", return_value=vision), \
-                 patch.object(renamer, "pdf_to_images", side_effect=lambda path: [Path(path).name]) as render, \
+                 patch.object(renamer, "pdf_to_images", side_effect=lambda path: [Page(Path(path).name)]) as render, \
                  patch.object(renamer, "ocr_page", side_effect=ocr), \
                  patch.object(renamer, "extract_sender", side_effect=sender), redirect_stdout(output):
                 renamer.main()
@@ -125,3 +129,113 @@ class WindowsSenderTests(unittest.TestCase):
         self.assertNotIn("Northwind Utilities", prompts[0])
         self.assertIn("Northwind Utilities", prompts[1])
         self.assertEqual(log.getvalue().count("Ollama"), 2)
+
+
+class WindowsPreviewQualityTests(unittest.TestCase):
+    def test_exact_letterhead_requires_independent_recipient_and_no_competing_agency(self):
+        company = "Contoso Ltd"
+        with patch.object(sys, "platform", "win32"), patch.object(renamer, "ollama_chat") as chat:
+            for header, sender in renamer.AGENCY_HEADERS.items():
+                self.assertEqual(renamer.extract_sender(f"{header.upper()}\n123 Main Street\n{company}", company), sender)
+            chat.assert_not_called()
+        for lines in (["IRS", company], ["Internal Revenue Service", "Other Company"],
+                      ["Internal Revenue Service", "Indiana Department of Revenue", company],
+                      ["Notice", "Subject", "References", "Internal Revenue Service", company]):
+            self.assertIsNone(renamer.agency_sender(lines, company))
+
+    def test_return_address_evidence_in_first_request(self):
+        letter = "\n".join(["Notice"] * 16 + ["Northwind Utilities", "PO Box 234"] + ["Terms"] * 30)
+        answer = {"sender": "Northwind", "sender_as_printed": "Northwind Utilities"}
+        with patch.object(sys, "platform", "win32"), patch.object(renamer, "ollama_chat", return_value=answer) as chat:
+            self.assertEqual(renamer.extract_sender(letter, "Contoso Ltd"), "Northwind")
+            chat.assert_called_once()
+            self.assertIn("Northwind Utilities\nPO Box 234", chat.call_args.args[0]["messages"][0]["content"])
+
+    def test_blank_page_skipped_but_faint_text_kept(self):
+        blank = renamer.Image.new("RGB", (40, 40), "white")
+        faint = blank.copy()
+        faint.putpixel((10, 10), (230, 230, 230))
+        with patch.object(renamer, "pdf_to_images", return_value=[blank, faint]), \
+             patch.object(renamer, "ocr_page", return_value=["Notice"]) as ocr:
+            text, images, error, _ = next(renamer.windows_preview_scans(".", ["test.pdf"], True))
+        ocr.assert_called_once_with(faint)
+        self.assertEqual((text, images, error), ("Notice", [faint], None))
+
+    def test_recipient_keeps_full_page_and_sender_has_short_timeout(self):
+        import base64
+        page = renamer.Image.new("RGB", (1600, 2000), "white")
+        calls = []
+
+        def reply(req, timeout):
+            msg = json.loads(req.data)["messages"][0]
+            if "images" not in msg:
+                calls.append(("text", timeout))
+                raise TimeoutError()
+            with renamer.Image.open(io.BytesIO(base64.b64decode(msg["images"][0]))) as img:
+                calls.append((img.size, timeout))
+            if timeout == 15:
+                raise TimeoutError()
+            return io.BytesIO(json.dumps({"message": {"content": json.dumps({"recipient": "Contoso Ltd"})}}).encode())
+
+        with patch.object(sys, "platform", "win32"), patch.object(renamer.urllib.request, "urlopen", reply):
+            names = renamer.name_index([{"name": "Contoso Ltd"}])
+            self.assertEqual(renamer.read_recipient("invoice", "", names, True, [page]), ("Contoso Ltd", "vision model"))
+            self.assertEqual(renamer.extract_sender_vision([page], "Contoso Ltd"), "UNKNOWN")
+        self.assertEqual(calls, [("text", 600), ((1600, 2000), 600), ((1229, 1536), 15)])
+        self.assertEqual(page.size, (1600, 2000))
+
+    def test_apply_unknown_sender_but_leave_unmatched_company_alone(self):
+        with tempfile.TemporaryDirectory() as folder:
+            known, unknown = Path(folder, "a.pdf"), Path(folder, "b.pdf")
+            known.write_bytes(b"known")
+            unknown.write_bytes(b"unknown")
+            pages = [renamer.Image.new("RGB", (40, 40), "black")]
+            stages = []
+
+            def chat(body, stage):
+                stages.append(stage)
+                if stage == "sender vision":
+                    raise TimeoutError()
+                return {}
+
+            with patch.object(sys, "platform", "win32"), \
+                 patch.object(renamer, "CACHE_FILE", str(Path(folder, "cache.json"))), \
+                 patch.object(renamer, "load_reference_list", return_value={"companies": [{"name": "Contoso Ltd"}]}), \
+                 patch.object(renamer, "check_ollama", return_value={renamer.LOCAL_MODEL}), \
+                 patch.object(renamer, "ollama_has_vision", return_value=True), \
+                 patch.object(renamer, "pdf_to_images", return_value=pages), \
+                 patch.object(renamer, "ocr_page", side_effect=[["Contoso Ltd"], ["Invoice"]]), \
+                 patch.object(renamer, "ollama_chat", side_effect=chat), redirect_stdout(io.StringIO()) as output:
+                with patch.object(sys, "argv", ["rename", folder, "--dry-run"]):
+                    renamer.main()
+                self.assertTrue(known.exists())
+                self.assertIn("recipient not found", output.getvalue())
+                renamer.apply_cached_renames(folder)
+            self.assertEqual(stages, ["sender text", "sender vision", "recipient text model", "recipient vision model"])
+            self.assertEqual(Path(folder, "Contoso Ltd - From UNKNOWN.pdf").read_bytes(), b"known")
+            self.assertEqual(unknown.read_bytes(), b"unknown")
+
+    def test_all_unresolved_preview_supersedes_old_plan(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(sys, "platform", "win32"), \
+             patch.object(renamer, "CACHE_FILE", str(Path(folder, "preview.json"))), redirect_stdout(io.StringIO()):
+            original = Path(folder, "a.pdf")
+            original.touch()
+            renamer.save_rename_cache(folder, [{"original_file": original.name, "company": "Contoso Ltd", "sender": "IRS"}])
+            renamer.save_rename_cache(folder, [{"original_file": original.name, "error": "recipient not found"}])
+            renamer.apply_cached_renames(folder)
+            self.assertTrue(original.exists())
+
+    def test_sender_wait_is_bounded_even_when_transport_blocks(self):
+        release = threading.Event()
+        page = renamer.Image.new("RGB", (40, 40), "black")
+
+        def slow_reply(body, stage):
+            release.wait(2)
+            return {"sender": "Late answer"}
+
+        try:
+            with patch.object(sys, "platform", "win32"), patch.object(renamer, "WINDOWS_SENDER_TIMEOUT", 0.05), \
+                 patch.object(renamer, "ollama_chat", slow_reply):
+                self.assertEqual(renamer.extract_sender_vision([page], "Contoso Ltd"), "UNKNOWN")
+        finally:
+            release.set()

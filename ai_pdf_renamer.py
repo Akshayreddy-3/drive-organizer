@@ -391,6 +391,9 @@ def windows_preview_scans(folder, pdfs, use_vision):
         images = []
         try:
             images = pdf_to_images(os.path.join(folder, fn))
+            # Only discard uniformly near-white pages. Keep faint text and logos.
+            images = [img for img in images if not all(lo >= 250 and hi - lo <= 2
+                                                       for lo, hi in img.getextrema())]
             text, error = ocr_images(images), None
         except Exception as exc:
             text, error = "", str(exc)
@@ -516,12 +519,40 @@ def hide_recipient(text: str, recipient: str) -> str:
     """Replace every OCR line naming the recipient; a small model otherwise picks it as the sender."""
     return "\n".join("[RECIPIENT]" if same_org(line, recipient) else line for line in text.splitlines())
 
+WINDOWS_SENDER_TIMEOUT = 15
+AGENCY_HEADERS = {
+    "internal revenue service": "IRS",
+    "missouri department of labor and industrial relations": "MISSOURI DEPARTMENT OF LABOR AND INDUSTRIAL RELATIONS",
+    "massachusetts department of unemployment assistance": "Massachusetts Department of Unemployment Assistance",
+    "indiana department of revenue": "Indiana Department of Revenue",
+    "california employment development department": "EDD",
+}
+
+def agency_sender(lines, recipient):
+    # A bare acronym, body reference or agency named in the address is insufficient.
+    header = [" ".join(line.casefold().split()) for line in lines[:12]]
+    hits = {AGENCY_HEADERS[line] for line in header if line in AGENCY_HEADERS}
+    if len(hits) != 1:
+        return None
+    # Do not shortcut a letter from another organization that mentions an agency.
+    index = 1 if header[0] in ("department of the treasury", "u.s. department of the treasury") else 0
+    if index >= len(header):
+        return None
+    line = header[index]
+    sender = AGENCY_HEADERS.get(line)
+    if not sender or same_org(line, recipient) or same_org(sender, recipient):
+        return None
+    if any(plain_normalize(other) == plain_normalize(recipient) for other in lines[index+1:30]):
+        return sender
+    return None
+
 def ollama_chat(body, stage):
     req = urllib.request.Request(f"{OLLAMA_URL}/api/chat", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     start = time.perf_counter()
     try:
-        with urllib.request.urlopen(req, timeout=600) as resp:
+        timeout = WINDOWS_SENDER_TIMEOUT if sys.platform == "win32" and stage == "sender vision" else 600
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(json.loads(resp.read())["message"]["content"])
     finally:
         if sys.platform == "win32":
@@ -530,11 +561,21 @@ def ollama_chat(body, stage):
 def extract_sender(text: str, recipient: str, model: str = LOCAL_MODEL) -> str:
     """Ask the local Ollama model for the sender with the recipient's lines hidden:
     first the top of the letter (letterhead/return address), then the whole letter."""
+    if sys.platform == "win32":
+        agency = agency_sender(text.splitlines(), recipient)
+        if agency:
+            print("    Sender identified from agency letterhead.")
+            return agency
     hidden = hide_recipient(text, recipient)
     lines = hidden.splitlines()
     if sys.platform == "win32" and len(lines) > SENDER_LINES:
         # Look for letterhead and signatures before sending the entire body.
-        top = "\n".join(lines[:12] + ["..."] + lines[-6:])
+        # Include the organization above any additional return address.
+        extra = set()
+        for i in range(12, min(30, len(lines) - 6)):
+            if re.match(r"^\s*(?:P\.?\s*O\.?\s+Box\b|\d+\s+.*\b(?:Street|St|Road|Rd|Ave|Blvd)\b)", lines[i], re.I):
+                extra.update(range(max(12, i - 2), i + 1))
+        top = "\n".join(lines[:12] + [lines[i] for i in sorted(extra)] + ["..."] + lines[-6:])
     else:
         top = "\n".join(lines[:SENDER_LINES])
     for visible in ([top] if top == hidden else [top, hidden]):
@@ -565,8 +606,13 @@ def extract_sender_vision(images: list, recipient: str, model: str = VISION_MODE
     """Send the actual page images to a vision model to read logos, stamps,
     and letterheads that OCR missed. Used as a fallback when text-based
     extraction returns UNKNOWN."""
+    if not images:
+        return "UNKNOWN"
     img_list = []
     for img in images:
+        if sys.platform == "win32" and max(img.size) > 1536:
+            img = img.copy()
+            img.thumbnail((1536, 1536), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=90)
         img_list.append(base64.b64encode(buf.getvalue()).decode())
@@ -580,10 +626,25 @@ def extract_sender_vision(images: list, recipient: str, model: str = VISION_MODE
                       "images": img_list}],
     }
     try:
-        data = ollama_chat(body, "sender vision")
+        if sys.platform == "win32":
+            # A socket timeout alone can restart on each read. Bound the entire wait.
+            from concurrent.futures import Future
+            from threading import Thread
+            result = Future()
+
+            def request_sender():
+                try:
+                    result.set_result(ollama_chat(body, "sender vision"))
+                except Exception as exc:
+                    result.set_exception(exc)
+
+            Thread(target=request_sender, daemon=True).start()
+            data = result.result(timeout=WINDOWS_SENDER_TIMEOUT)
+        else:
+            data = ollama_chat(body, "sender vision")
+        sender = (data.get("sender") or "").strip()
     except Exception:
         return "UNKNOWN"
-    sender = (data.get("sender") or "").strip()
     if not sender or sender.lower() in ("unknown", "n/a", "none") or same_org(sender, recipient):
         return "UNKNOWN"
     return sender
@@ -622,9 +683,12 @@ def read_recipient(text: str, pdf_path: str, names: dict, use_vision: bool, imag
                     img.save(buf, format="JPEG", quality=90)
                     message["images"].append(base64.b64encode(buf.getvalue()).decode())
             data = ollama_chat(body, "recipient " + how)
+            candidate = str(data.get("recipient") or "").strip()
+            if sys.platform == "win32" and candidate.lower() in ("", "unknown", "n/a", "none"):
+                continue
+            company, _ = match_name_in_text(candidate, names)
         except Exception:
             continue
-        company, _ = match_name_in_text(str(data.get("recipient") or ""), names)
         if company:
             return company, how
     return None, None
@@ -918,7 +982,8 @@ def print_summary(results: list, total_api_calls: int, total_keys_used: int):
 def save_rename_cache(folder: str, results: list):
     """Save dry-run analysis results to disk for fast application."""
     valid_results = [r for r in results if not r.get("error") and r.get("company")]
-    if not valid_results:
+    # An all-unmatched Windows preview must replace any previous rename plan.
+    if not valid_results and sys.platform != "win32":
         return
 
     cache_data = {
@@ -929,6 +994,9 @@ def save_rename_cache(folder: str, results: list):
     try:
         with open(CACHE_FILE, "w", encoding="utf-8") as f:
             json.dump(cache_data, f, indent=2)
+        if not valid_results:
+            print("  No confirmed companies. No renames to apply.")
+            return
         print("\n" + "─"*70)
         print("  💾 DRY-RUN RESULTS CACHED!")
         print("  Run the following command to apply renames WITHOUT calling AI again:")
@@ -1158,8 +1226,10 @@ def main():
                     raise ValueError(ocr_error)
                 print(f"    ⚠️  Couldn't read the text ({ocr_error}) — asking the vision model")
             company, how = match_company(fn, text, companies)
+            if scans is not None:
+                print(f"    Local company matching: {time.perf_counter() - model_start:.3f}s")
             if company is None:             # not found, or the filename and the letter disagree
-                company, read_how = read_recipient(text, fp, names, use_vision, images)
+                company, read_how = read_recipient(text, fp, names, use_vision and images != [], images)
                 if company:
                     how = read_how
                     print(f"    🔎 Recipient read by the {how}: {company}")
@@ -1170,7 +1240,7 @@ def main():
                 except Exception as e:      # timeout or a bad answer: the vision model gets a turn
                     print(f"    ⚠️  Text model failed ({e})")
             # Vision fallback: the page images show logos, stamps and letterheads OCR can't read
-            if sender == "UNKNOWN" and company and use_vision:
+            if sender == "UNKNOWN" and company and use_vision and images != []:
                 print("    👁️  Text model missed sender — trying vision model…")
                 if images is None:
                     images = pdf_to_images(fp)
