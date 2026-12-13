@@ -1,3 +1,5 @@
-Windows now reads the next PDF while Ollama processes the current one in **Preview names**. Vision fallback reuses the rendered pages. The preview shows total time and average time per PDF for OCR and model processing.
+Windows now uses Tesseract Fast for English scans and falls back to RapidOCR when it finds too little text. No separate OCR installation is needed.
 
-Use **Preview names** and **Apply renames** as usual.
+For long letters, the first sender request uses the opening and closing lines. If needed, Drive Organizer retries with more text. Preview names shows the time for each Ollama request.
+
+Review the suggested names before applying them, especially for rotated scans. For best results, scan pages upright.
