@@ -348,10 +348,34 @@ def ocr_page(img) -> List[str]:
 
 def ocr_pdf(pdf_path: str) -> str:
     """On-device OCR of the first pages; lines come back top-to-bottom."""
-    lines = []
-    for img in pdf_to_images(pdf_path):
-        lines.extend(ocr_page(img))
-    return "\n".join(lines)
+    return ocr_images(pdf_to_images(pdf_path))
+
+def ocr_images(images) -> str:
+    return "\n".join(line for img in images for line in ocr_page(img))
+
+def windows_preview_scans(folder, pdfs, use_vision):
+    """Read one scan ahead while Ollama handles the current one. One worker owns
+    both PyMuPDF and RapidOCR. Retain pages only when vision may need them."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def read(fn):
+        start = time.perf_counter()
+        images = []
+        try:
+            images = pdf_to_images(os.path.join(folder, fn))
+            text, error = ocr_images(images), None
+        except Exception as exc:
+            text, error = "", str(exc)
+        return text, images if use_vision else None, error, time.perf_counter() - start
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        pending = worker.submit(read, pdfs[0])
+        for fn in pdfs[1:]:
+            current = pending.result()
+            pending = worker.submit(read, fn)
+            yield current
+        last = pending.result()
+    yield last
 
 def name_index(companies: list) -> dict:
     """normalized name → company name; None when two different companies normalize alike."""
@@ -535,7 +559,7 @@ Return JSON with:
 Use "UNKNOWN" if no recipient name is shown.
 """
 
-def read_recipient(text: str, pdf_path: str, names: dict, use_vision: bool):
+def read_recipient(text: str, pdf_path: str, names: dict, use_vision: bool, images=None):
     """When the letter text names none (or several) of your companies, ask the text model, then
     the vision model, who the mail is addressed to, and match that one name against your list
     here. The list itself is never sent. Returns (company, how)."""
@@ -553,7 +577,9 @@ def read_recipient(text: str, pdf_path: str, names: dict, use_vision: bool):
         try:
             if with_images:
                 message["images"] = []
-                for img in pdf_to_images(pdf_path):
+                if images is None:
+                    images = pdf_to_images(pdf_path)
+                for img in images:
                     buf = io.BytesIO()
                     img.save(buf, format="JPEG", quality=90)
                     message["images"].append(base64.b64encode(buf.getvalue()).decode())
@@ -1067,6 +1093,10 @@ def main():
     name_tracker = NameTracker()  # tracks duplicate company+sender across all files
     names = name_index(companies)
 
+    scans = None
+    if sys.platform == "win32" and args.dry_run:
+        scans = windows_preview_scans(scan_folder, pdfs, use_vision)
+        total_ocr = total_model = 0.0
     for i, fn in enumerate(pdfs, 1):
         eta_str = ""
         if i > 1:
@@ -1078,15 +1108,23 @@ def main():
         r = {"original_file": fn, "new_filename": None,
              "company": None, "sender": None,
              "is_known_company": False, "error": None}
-        try:
+        images = ocr_error = None
+        if scans is not None:
+            text, images, ocr_error, ocr_seconds = next(scans)
+            model_start = time.perf_counter()
+        else:
             try:
                 text = ocr_pdf(fp)
-            except Exception as e:          # the vision model reads the page instead
-                print(f"    ⚠️  Couldn't read the text ({e}) — asking the vision model")
-                text = ""
+            except Exception as e:
+                text, ocr_error = "", str(e)
+        try:
+            if ocr_error is not None:
+                if use_vision and images == []:   # PDF rendering itself failed
+                    raise ValueError(ocr_error)
+                print(f"    ⚠️  Couldn't read the text ({ocr_error}) — asking the vision model")
             company, how = match_company(fn, text, companies)
             if company is None:             # not found, or the filename and the letter disagree
-                company, read_how = read_recipient(text, fp, names, use_vision)
+                company, read_how = read_recipient(text, fp, names, use_vision, images)
                 if company:
                     how = read_how
                     print(f"    🔎 Recipient read by the {how}: {company}")
@@ -1099,7 +1137,9 @@ def main():
             # Vision fallback: the page images show logos, stamps and letterheads OCR can't read
             if sender == "UNKNOWN" and company and use_vision:
                 print("    👁️  Text model missed sender — trying vision model…")
-                sender = extract_sender_vision(pdf_to_images(fp), company, VISION_MODEL)
+                if images is None:
+                    images = pdf_to_images(fp)
+                sender = extract_sender_vision(images, company, VISION_MODEL)
             r.update(company=company, sender=sender, is_known_company=company is not None)
             if not company and how == "conflict":
                 r["error"] = "filename and letter point to different companies, and the models couldn't tell which"
@@ -1112,6 +1152,12 @@ def main():
         except Exception as e:
             r["error"] = f"Local analysis failed: {e}"
 
+        if scans is not None:
+            model_seconds = time.perf_counter() - model_start
+            total_ocr += ocr_seconds
+            total_model += model_seconds
+            print(f"    OCR {ocr_seconds:.1f}s | matching + model {model_seconds:.1f}s")
+
         if r["error"] is None:
             try:
                 r["new_filename"] = rename_pdf(fp, company, sender, args.dry_run, name_tracker)
@@ -1122,6 +1168,11 @@ def main():
             print(f"    ⚠️  Unresolved: {r['error']}")
             r["error"] = f"Unresolved — {r['error']}"
             unresolved.append(r)
+
+    if scans is not None:
+        print(f"  Preview of {len(pdfs)} PDFs took {time.time() - start_time:.1f}s. "
+              f"Overlapping stages averaged {total_ocr / len(pdfs):.1f}s for OCR and "
+              f"{total_model / len(pdfs):.1f}s for matching + model per PDF.")
 
     # ── Gemini fallback (only with --gemini-fallback) ──
     total_api_calls = 0

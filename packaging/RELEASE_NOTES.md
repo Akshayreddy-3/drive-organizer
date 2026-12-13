@@ -1,1 +1,3 @@
-Windows users can enable **Connect Tailscale while using Organizer** in Settings after installing Tailscale and signing in. Close the last Organizer tab to finish the current job and exit. Organizer disconnects Tailscale only when it started the connection.
+Windows now reads the next PDF while Ollama processes the current one in **Preview names**. Vision fallback reuses the rendered pages. The preview shows total time and average time per PDF for OCR and model processing.
+
+Use **Preview names** and **Apply renames** as usual.
