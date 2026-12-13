@@ -3,7 +3,7 @@
 ai_pdf_renamer.py - Scanned PDF Renamer (local-first, optional Gemini fallback)
 
   🔒 LOCAL BY DEFAULT: nothing leaves this computer
-    OCR       — on-device (Apple Vision on Mac, RapidOCR on Windows), pages rendered at 300 DPI
+    OCR       — on-device (Apple Vision on Mac, Tesseract Fast with RapidOCR fallback on Windows), pages rendered at 300 DPI
     Recipient — matched in code against your company list (filename prefix + letter text)
     Sender    — small local model via Ollama; kept only if its quote is really in the letter
 
@@ -339,8 +339,9 @@ def windows_fast_ocr(img):
     """Read an English scan locally with MuPDF's Tesseract engine."""
     folder = (os.path.join(sys._MEIPASS, "tessdata") if getattr(sys, "frozen", False)
               else os.path.join(sys.prefix, "share", "tessdata"))
-    gray = img.convert("L").resize(tuple(max(1, n * 2 // 3) for n in img.size), Image.Resampling.LANCZOS)
-    pix = fitz.Pixmap(fitz.csGRAY, gray.width, gray.height, gray.tobytes(), False)
+    # MuPDF OCR can return empty text for grayscale pixmaps. Keep RGB.
+    page = img.resize(tuple(max(1, n * 2 // 3) for n in img.size), Image.Resampling.LANCZOS)
+    pix = fitz.Pixmap(fitz.csRGB, page.width, page.height, page.tobytes(), False)
     pix.set_dpi(200, 200)
     pdf = pix.pdfocr_tobytes(compress=False, language="eng", tessdata=folder)
     with fitz.open(stream=pdf, filetype="pdf") as doc:
@@ -348,7 +349,7 @@ def windows_fast_ocr(img):
 
 def ocr_page(img) -> List[str]:
     """Text lines of one page image, top-to-bottom, read on this computer:
-    Apple Vision on a Mac, RapidOCR (models bundled in the package) elsewhere."""
+    Apple Vision on Mac, Tesseract Fast on Windows, RapidOCR as a fallback."""
     if ocrmac is not None:
         return [text for text, _conf, _bbox in
                 ocrmac.OCR(img, recognition_level="accurate", language_preference=["en-US"]).recognize()]
@@ -357,7 +358,7 @@ def ocr_page(img) -> List[str]:
             lines = windows_fast_ocr(img)
             if sum(c.isalnum() for line in lines for c in line) >= 12:
                 return lines
-        except (RuntimeError, ValueError, OSError) as exc:
+        except (RuntimeError, ValueError, OSError, fitz.mupdf.FzErrorBase) as exc:
             print(f"    Fast OCR unavailable ({exc}); using RapidOCR.")
     global _rapid_engine
     if _rapid_engine is None:
@@ -515,11 +516,27 @@ def hide_recipient(text: str, recipient: str) -> str:
     """Replace every OCR line naming the recipient; a small model otherwise picks it as the sender."""
     return "\n".join("[RECIPIENT]" if same_org(line, recipient) else line for line in text.splitlines())
 
+def ollama_chat(body, stage):
+    req = urllib.request.Request(f"{OLLAMA_URL}/api/chat", data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    start = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            return json.loads(json.loads(resp.read())["message"]["content"])
+    finally:
+        if sys.platform == "win32":
+            print(f"    Ollama {stage}: {time.perf_counter() - start:.1f}s")
+
 def extract_sender(text: str, recipient: str, model: str = LOCAL_MODEL) -> str:
     """Ask the local Ollama model for the sender with the recipient's lines hidden:
     first the top of the letter (letterhead/return address), then the whole letter."""
     hidden = hide_recipient(text, recipient)
-    top = "\n".join(hidden.splitlines()[:SENDER_LINES])
+    lines = hidden.splitlines()
+    if sys.platform == "win32" and len(lines) > SENDER_LINES:
+        # Look for letterhead and signatures before sending the entire body.
+        top = "\n".join(lines[:12] + ["..."] + lines[-6:])
+    else:
+        top = "\n".join(lines[:SENDER_LINES])
     for visible in ([top] if top == hidden else [top, hidden]):
         body = {
             "model": model, "stream": False, "think": False, "format": SENDER_SCHEMA,
@@ -527,10 +544,7 @@ def extract_sender(text: str, recipient: str, model: str = LOCAL_MODEL) -> str:
             "messages": [{"role": "user",
                           "content": SENDER_PROMPT.format(recipient=recipient) + visible[:MAX_OCR_CHARS]}],
         }
-        req = urllib.request.Request(f"{OLLAMA_URL}/api/chat", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=600) as resp:   # slow CPU-only servers need minutes for a full letter
-            data = json.loads(json.loads(resp.read())["message"]["content"])
+        data = ollama_chat(body, "sender text")
         sender = grounded_sender(data, text, recipient)
         if sender != "UNKNOWN":
             return sender
@@ -565,11 +579,8 @@ def extract_sender_vision(images: list, recipient: str, model: str = VISION_MODE
                       "content": VISION_SENDER_PROMPT.format(recipient=recipient),
                       "images": img_list}],
     }
-    req = urllib.request.Request(f"{OLLAMA_URL}/api/chat", data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=600) as resp:
-            data = json.loads(json.loads(resp.read())["message"]["content"])
+        data = ollama_chat(body, "sender vision")
     except Exception:
         return "UNKNOWN"
     sender = (data.get("sender") or "").strip()
@@ -610,10 +621,7 @@ def read_recipient(text: str, pdf_path: str, names: dict, use_vision: bool, imag
                     buf = io.BytesIO()
                     img.save(buf, format="JPEG", quality=90)
                     message["images"].append(base64.b64encode(buf.getvalue()).decode())
-            req = urllib.request.Request(f"{OLLAMA_URL}/api/chat", data=json.dumps(body).encode(),
-                                         headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=600) as resp:
-                data = json.loads(json.loads(resp.read())["message"]["content"])
+            data = ollama_chat(body, "recipient " + how)
         except Exception:
             continue
         company, _ = match_name_in_text(str(data.get("recipient") or ""), names)

@@ -203,6 +203,12 @@ def main():
     out = run_in_app(MAKE_LETTERS, scans)
     check("the app's PDF library writes the test letters", len(os.listdir(scans)) == 4, out.stderr[-400:])
 
+    if WINDOWS:
+        out = run_in_app("import ai_pdf_renamer as r, sys; "
+                         "print(r.windows_fast_ocr(r.pdf_to_images(sys.argv[3])[0]))",
+                         os.path.join(scans, "scan05142026212549.pdf"))
+        check("bundled Tesseract reads the letterhead", "NORTHWIND" in out.stdout, (out.stdout + out.stderr)[-400:])
+
     model = ThreadingHTTPServer(("127.0.0.1", free_port()), FakeOllama)
     threading.Thread(target=model.serve_forever, daemon=True).start()
     model_url = f"http://127.0.0.1:{model.server_address[1]}"

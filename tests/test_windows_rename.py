@@ -104,3 +104,24 @@ class WindowsOCRTests(unittest.TestCase):
              patch.object(renamer, "_rapid_engine") as engine:
             self.assertEqual(renamer.ocr_page(None), lines)
             engine.assert_not_called()
+
+
+class WindowsSenderTests(unittest.TestCase):
+    def test_short_request_includes_signature_and_retries_with_body(self):
+        letter = "\n".join(["Letterhead"] * 16 + ["Northwind Utilities"] + ["Payment"] * 36 + ["Signature"])
+        prompts = []
+
+        def reply(req, timeout):
+            prompts.append(json.loads(req.data)["messages"][0]["content"])
+            name = "Northwind Utilities" if len(prompts) == 2 else "UNKNOWN"
+            answer = json.dumps({"sender": name, "sender_as_printed": name})
+            return io.BytesIO(json.dumps({"message": {"content": answer}}).encode())
+
+        with patch.object(sys, "platform", "win32"), patch.object(renamer.urllib.request, "urlopen", reply), \
+             redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(renamer.extract_sender(letter, "Contoso Ltd"), "Northwind Utilities")
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("Signature", prompts[0])
+        self.assertNotIn("Northwind Utilities", prompts[0])
+        self.assertIn("Northwind Utilities", prompts[1])
+        self.assertEqual(log.getvalue().count("Ollama"), 2)
